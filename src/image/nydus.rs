@@ -178,7 +178,7 @@ pub struct NydusImage {
     #[cfg(target_os = "linux")]
     store_tx: Option<SyncSender<ChunkStoreRequest>>,
     #[cfg(target_os = "linux")]
-    store_worker: Mutex<Option<thread::JoinHandle<()>>>,
+    store_worker: Option<thread::JoinHandle<()>>,
     #[cfg(target_os = "linux")]
     store_dropped_count: AtomicU64,
     #[cfg(target_os = "linux")]
@@ -264,9 +264,9 @@ impl NydusImage {
             let (tx, rx) = mpsc::sync_channel(CHUNK_STORE_REQ_BUF_SIZE);
             let worker = ChunkStoreWorker::new(chunk_db.clone(), rx);
             let handle = thread::spawn(move || worker.run());
-            (Some(tx), Mutex::new(Some(handle)))
+            (Some(tx), Some(handle))
         } else {
-            (None, Mutex::new(None))
+            (None, None)
         };
 
         Ok(Self {
@@ -288,6 +288,14 @@ impl NydusImage {
             i_time,
             metrics: FsReadMetrics::new("nydus"),
         })
+    }
+
+    // A mount owns the process. Best-effort backfill can be blocked on
+    // another process's LMDB writer and must not hold up unmount.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn detach_backfill(mut self) -> Self {
+        self.store_worker.take();
+        self
     }
 
     #[cfg(target_os = "linux")]
@@ -884,14 +892,12 @@ impl fuse_backend_rs::api::filesystem::FileSystem for NydusImage {
 #[cfg(target_os = "linux")]
 impl Drop for NydusImage {
     fn drop(&mut self) {
-        // Drop the sender to signal the worker thread to exit
-        drop(self.store_tx.take());
-
-        // Wait for the worker thread to finish
-        if let Ok(mut guard) = self.store_worker.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
-            }
+        // Library callers still wait for queued writes. For mounts, let
+        // store_tx drop after the image's DB references so the detached
+        // worker owns the final ChunkDB drop (and its writer join).
+        if let Some(handle) = self.store_worker.take() {
+            drop(self.store_tx.take());
+            let _ = handle.join();
         }
     }
 }

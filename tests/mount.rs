@@ -283,7 +283,7 @@ fn nydus_direct_reads_file() {
 
 #[test]
 #[ignore = "requires Linux FUSE privileges and nydus-image v2.4.0"]
-fn nydus_mount_reads_file() {
+fn nydus_mount_exits_while_cache_writer_is_blocked() {
     init_tracing();
     let nydus_image = std::env::var("DISTILL_FS_NYDUS_IMAGE").expect("set DISTILL_FS_NYDUS_IMAGE");
     let temp = tempfile::TempDir::new().unwrap();
@@ -293,6 +293,22 @@ fn nydus_mount_reads_file() {
     let (bootstrap, config) =
         build_nydus_fixture(&nydus_image, &temp, expected, &["--fs-version", "5"]);
 
+    // Initialize the named databases before taking the writer lock so the
+    // child can open them read-only and queue backfill on its first read.
+    let chunks = temp.path().join("chunks");
+    let index = temp.path().join("index");
+    fs::create_dir(&chunks).unwrap();
+    fs::create_dir(&index).unwrap();
+    drop(ChunkDB::new(&chunks).unwrap());
+    // SAFETY: only this test and its child use this private LMDB directory.
+    let env = unsafe {
+        heed::EnvOpenOptions::new()
+            .read_txn_without_tls()
+            .max_readers(distill_fs::backend::chunkdb::LMDB_MAX_READERS)
+            .open(&chunks)
+            .unwrap()
+    };
+    let _held = env.write_txn().unwrap();
     let mut mount = MountGuard::spawn(
         &[
             "mount",
@@ -304,12 +320,22 @@ fn nydus_mount_reads_file() {
             bootstrap.to_str().unwrap(),
             "--cfg",
             config.to_str().unwrap(),
+            "--chunk-db-dir",
+            chunks.to_str().unwrap(),
+            "--image-meta-dir",
+            index.to_str().unwrap(),
             "--mountpoint",
             mountpoint.to_str().unwrap(),
         ],
         &mountpoint,
     );
     mount.wait_for_file(&mountpoint.join("hello.txt"), expected);
+    assert!(Command::new("kill")
+        .args(["-TERM", &mount.child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(mount.wait_for_exit().success());
 }
 
 fn fixture_blobs(temp: &tempfile::TempDir) -> Vec<String> {
